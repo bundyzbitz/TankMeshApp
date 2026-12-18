@@ -14,6 +14,10 @@ import {
   setDisplayOrder,
   getThresholds,
   setThresholds,
+  getAlertState,
+  setAlertState,
+  clearAlertState,
+  setTankName,
 } from './persist';
 import { AppSettings, Tank, MAX_TANKS, TankCal, TankMesh } from '../types';
 import {
@@ -196,23 +200,29 @@ class TankStore {
     this.setVisibleGroups([...this.state.settings.visibleGroups, g]);
   }
 
-  private alertState = new Map<string, 'ok' | 'below' | 'above'>();
-
-  private checkThresholdCrossing(prev: Tank, next: Tank) {
+  private async checkThresholdCrossing(prev: Tank, next: Tank) {
     if (!this.state.settings.alertsEnabled) return;
     const classify = (t: Tank): 'ok' | 'below' | 'above' => {
       if (t.minThreshold != null && t.levelPercent < t.minThreshold) return 'below';
       if (t.maxThreshold != null && t.levelPercent > t.maxThreshold) return 'above';
       return 'ok';
     };
+    // This state is shared (via AsyncStorage, see persist.ts) with the
+    // headless background task, which runs in a separate JS context and
+    // can't see any in-memory state here. Both paths check-and-set the
+    // SAME persisted value before firing, so whichever one observes the
+    // crossing first "claims" it and the other sees nothing to fire —
+    // that's what stops the same crossing alerting twice.
+    //
     // Treat the first-ever observation of a tank as a transition from
     // "unknown" into whatever state it's in. That way a sensor already
     // below its min when the app launches, or a threshold set on a
     // tank that is already low, still buzzes.
-    const was = this.alertState.get(next.mac);
+    const was = await getAlertState(next.mac);
     const now = classify(next);
-    this.alertState.set(next.mac, now);
-    if (now !== 'ok' && was !== now) {
+    if (now === was) return;
+    await setAlertState(next.mac, now);
+    if (now !== 'ok') {
       this.fireAlert(next, now);
     }
   }
@@ -249,6 +259,10 @@ class TankStore {
     if (!this.ble.available) return;
     try {
       const r = await this.ble.syncTank(mac);
+      // Hand the real name to the shared cache so the background task
+      // (no GATT access) can use it too, instead of falling back to a
+      // bare MAC address in its notifications.
+      if (r.name) setTankName(mac, r.name).catch(() => { /* best-effort */ });
       this.updateTank(mac, (t) => ({
         ...t,
         name: r.name ?? t.name,
@@ -287,7 +301,7 @@ class TankStore {
     await setThresholds(mac, min, max);
     this.updateTank(mac, (t) => ({ ...t, minThreshold: min, maxThreshold: max }));
     // Reset edge state so the next out-of-range advert buzzes once.
-    this.alertState.delete(mac);
+    clearAlertState(mac).catch(() => { /* best-effort */ });
   }
 
   async setViewMode(mode: 'list' | 'grid') {
