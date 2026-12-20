@@ -10,6 +10,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import Constants from 'expo-constants';
 
 import { useTankStore, tankStore, selectAllTanks, selectKnownGroups } from '@/src/store/tankStore';
 import { rgbHex, batteryPercentFromMv } from '@/src/ble/protocol';
@@ -61,6 +62,9 @@ export default function SettingsScreen() {
               style={styles.logo}
               resizeMode="contain"
             />
+            <Text style={styles.versionText} testID="app-version">
+              Version {Constants.expoConfig?.version ?? '1.0.0'}
+            </Text>
           </View>
 
           <Section title="Groups">
@@ -312,6 +316,7 @@ const styles = StyleSheet.create({
 
   logoWrap: { alignItems: 'center', marginTop: 20, marginBottom: 4 },
   logo: { width: 220, height: 90 },
+  versionText: { color: '#8A8FA3', fontSize: 13, marginTop: 6, letterSpacing: 0.5 },
 
   section: { marginTop: 20 },
   sectionTitle: {
