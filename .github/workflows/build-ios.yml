@@ -1,0 +1,74 @@
+name: Build iOS IPA (unsigned, for Sideloadly)
+
+# Builds an UNSIGNED .ipa on a GitHub macOS runner - no Mac or paid Apple
+# account needed. Install it on the iPhone with Sideloadly (or AltStore)
+# on a PC, which signs it with your free Apple ID. Free-ID installs expire
+# after 7 days; just re-run Sideloadly with the same file to refresh.
+
+on:
+  workflow_dispatch:        # "Run workflow" button on the Actions tab
+  push:
+    branches: [main]        # also builds automatically on every push to main
+
+jobs:
+  build:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install JS dependencies
+        run: |
+          corepack enable
+          yarn install --non-interactive
+
+      - name: Generate native iOS project
+        run: npx expo prebuild --platform ios --no-install
+        env:
+          CI: 1
+
+      - name: Install CocoaPods
+        working-directory: frontend/ios
+        run: pod install
+
+      - name: Build app (no code signing)
+        working-directory: frontend/ios
+        run: |
+          WS=$(ls -d *.xcworkspace | head -1)
+          SCHEME="${WS%.xcworkspace}"
+          echo "Workspace: $WS  Scheme: $SCHEME"
+          set -o pipefail
+          xcodebuild \
+            -workspace "$WS" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build | tail -n 200
+
+      - name: Package .ipa
+        working-directory: frontend/ios
+        run: |
+          APP=$(ls -d build/Build/Products/Release-iphoneos/*.app | head -1)
+          echo "App bundle: $APP"
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP" Payload/
+          VER=$(node -p "require('../app.json').expo.version")
+          zip -qry "TankMesh-$VER-unsigned.ipa" Payload
+          ls -lh *.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: TankMesh-ipa-${{ github.run_number }}
+          path: frontend/ios/*.ipa
