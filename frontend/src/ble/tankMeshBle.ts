@@ -42,6 +42,19 @@ if (Platform.OS === 'android' || Platform.OS === 'ios') {
   }
 }
 
+// react-native-ble-plx v3 makes BleManager a SINGLETON: every
+// `new BleManager()` returns the same native client. So two TankMeshBle
+// instances (foreground store + background task) share one manager, one
+// scan and one scan callback. Calling destroy() or stopDeviceScan() from
+// one silently kills the other's scan. Track which instance owns the scan
+// so nobody tears down someone else's.
+let scanOwner: TankMeshBle | null = null;
+
+/** True while some TankMeshBle instance has a live scan running. */
+export function isScanActive(): boolean {
+  return scanOwner !== null;
+}
+
 export type AdvEvent = {
   mac: string;
   rssi: number | null;
@@ -62,6 +75,8 @@ export class TankMeshBle {
   private onAdv: ((e: AdvEvent) => void) | null = null;
   private onStatus: ((s: TankMeshBleStatus, msg?: string) => void) | null = null;
   private started = false;
+  private wantScan = false;          // caller asked for scanning; survive BT power cycles
+  private stateSub: any = null;      // permanent adapter-state listener
 
   get available(): boolean {
     return !!BleManager && (Platform.OS === 'android' || Platform.OS === 'ios');
@@ -87,6 +102,24 @@ export class TankMeshBle {
         onStatus('unsupported', `BLE native module missing: ${err?.message ?? err}`);
       }
     }
+    // Permanent adapter-state watcher. If Bluetooth is turned off (incl.
+    // Airplane Mode) the OS kills any running scan and never restarts it,
+    // so we must notice and resume ourselves when it comes back on.
+    if (this.manager && !this.stateSub) {
+      this.stateSub = this.manager.onStateChange((s: string) => {
+        if (s === 'PoweredOff' || s === 'Resetting' || s === 'Unauthorized') {
+          if (this.started) {
+            this.started = false;
+            if (scanOwner === this) scanOwner = null;
+          }
+          if (this.wantScan) {
+            this.onStatus?.(s === 'Unauthorized' ? 'permission-denied' : 'powered-off');
+          }
+        } else if (s === 'PoweredOn') {
+          if (this.wantScan && !this.started) this.beginScan();
+        }
+      }, false);
+    }
   }
 
   private async ensureAndroidPermissions(): Promise<boolean> {
@@ -109,6 +142,7 @@ export class TankMeshBle {
       this.onStatus?.('unsupported');
       return;
     }
+    this.wantScan = true;
     if (this.started) return;
     this.onStatus?.('requesting');
     const ok = await this.ensureAndroidPermissions();
@@ -116,25 +150,32 @@ export class TankMeshBle {
       this.onStatus?.('permission-denied');
       return;
     }
-    // Wait until powered on
+    // If not powered on yet, the permanent state listener (set up in
+    // init) starts the scan as soon as the adapter reports PoweredOn.
     const state = await this.manager.state();
     if (state !== 'PoweredOn') {
-      const sub = this.manager.onStateChange((s: string) => {
-        if (s === 'PoweredOn') {
-          sub.remove();
-          this.beginScan();
-        } else if (s === 'PoweredOff') {
-          this.onStatus?.('powered-off');
-        }
-      }, true);
+      if (state === 'PoweredOff') this.onStatus?.('powered-off');
       return;
     }
     this.beginScan();
   }
 
+  /** Force a fresh scan, e.g. when the app returns to the foreground or the
+   *  scan has gone quiet. Cheap and safe to call repeatedly. */
+  async restartScan(): Promise<void> {
+    if (!this.available || !this.manager) return;
+    if (this.started) {
+      try { this.manager.stopDeviceScan(); } catch { /* ignore */ }
+      this.started = false;
+      if (scanOwner === this) scanOwner = null;
+    }
+    await this.startScan();
+  }
+
   private beginScan() {
-    if (!this.manager) return;
+    if (!this.manager || this.started) return;
     this.started = true;
+    scanOwner = this;
     this.onStatus?.('scanning');
     // scan with null UUID filter — we filter by manufacturer bytes ourselves,
     // matches the ESP firmware which does the same.
@@ -143,6 +184,9 @@ export class TankMeshBle {
       { allowDuplicates: true, scanMode: 2 /* low latency */ },
       (error: any, device: any) => {
         if (error) {
+          // The native scan has ended; let restart/state logic bring it back.
+          this.started = false;
+          if (scanOwner === this) scanOwner = null;
           this.onStatus?.('error', String(error?.message ?? error));
           return;
         }
@@ -161,18 +205,27 @@ export class TankMeshBle {
   }
 
   stopScan() {
+    this.wantScan = false;
     if (this.manager && this.started) {
-      this.manager.stopDeviceScan();
+      // Only stop the shared native scan if it's actually ours.
+      if (scanOwner === this) {
+        try { this.manager.stopDeviceScan(); } catch { /* ignore */ }
+        scanOwner = null;
+      }
       this.started = false;
     }
   }
 
   destroy() {
     this.stopScan();
-    if (this.manager) {
-      try { this.manager.destroy(); } catch { /* ignore */ }
-      this.manager = null;
+    if (this.stateSub) {
+      try { this.stateSub.remove(); } catch { /* ignore */ }
+      this.stateSub = null;
     }
+    // Do NOT call manager.destroy(): the manager is a process-wide singleton
+    // (ble-plx v3) and destroying it kills every other user's scan and
+    // connections. Just drop our reference.
+    this.manager = null;
   }
 
   // Bundle a fetch + optional writes into one connection, mirroring the
@@ -193,7 +246,7 @@ export class TankMeshBle {
   }> {
     if (!this.available || !this.manager) throw new Error('BLE unsupported');
     // Stop scanning during connect to reduce radio contention.
-    const wasScanning = this.started;
+    const wasScanning = this.wantScan;
     this.stopScan();
 
     let device: any = null;
@@ -245,6 +298,7 @@ export class TankMeshBle {
         try { await device.cancelConnection(); } catch { /* ignore */ }
       }
       if (wasScanning) {
+        this.wantScan = true;
         this.beginScan();
       }
     }

@@ -18,10 +18,11 @@
 // same persisted state means whichever path notices first "claims" the
 // crossing and the other has nothing left to fire.
 
+import { Platform } from 'react-native';
 import * as TaskManager from 'expo-task-manager';
 import * as BackgroundTask from 'expo-background-task';
 
-import { TankMeshBle, AdvEvent } from '../ble/tankMeshBle';
+import { TankMeshBle, AdvEvent, isScanActive } from '../ble/tankMeshBle';
 import { loadSettings, getThresholds, getAlertState, setAlertState, getTankName } from '../store/persist';
 import { fireTankAlert } from '../notifications/local';
 
@@ -62,6 +63,16 @@ async function handleAdvert(e: AdvEvent) {
 
 TaskManager.defineTask(BACKGROUND_SCAN_TASK, async () => {
   try {
+    // iOS: background scans without a service-UUID filter receive nothing
+    // (our sensors advertise manufacturer data only), and iOS runs this task
+    // inside the live app process, where the shared BLE manager is busy with
+    // the foreground scan. Never touch BLE here on iOS.
+    if (Platform.OS === 'ios') return BackgroundTask.BackgroundTaskResult.Success;
+    // Any platform: if the app's own scan is already running in this
+    // process, it's handling alerts — starting/stopping a second scan on the
+    // shared manager would hijack and then kill it.
+    if (isScanActive()) return BackgroundTask.BackgroundTaskResult.Success;
+
     const settings = await loadSettings();
     if (!settings.notificationsEnabled || !settings.notificationsPermitted) {
       return BackgroundTask.BackgroundTaskResult.Success; // nothing to do, not a failure
@@ -91,6 +102,12 @@ TaskManager.defineTask(BACKGROUND_SCAN_TASK, async () => {
 });
 
 export async function registerBackgroundScan(): Promise<void> {
+  // Not useful on iOS (see task comment) - also remove any registration an
+  // earlier build left behind.
+  if (Platform.OS === 'ios') {
+    await unregisterBackgroundScan();
+    return;
+  }
   try {
     const already = await TaskManager.isTaskRegisteredAsync(BACKGROUND_SCAN_TASK);
     if (already) return;

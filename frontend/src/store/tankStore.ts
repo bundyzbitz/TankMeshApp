@@ -3,7 +3,7 @@
 
 import { useSyncExternalStore } from 'react';
 import * as Haptics from 'expo-haptics';
-import { Platform } from 'react-native';
+import { Platform, AppState } from 'react-native';
 import { TankMeshBle, TankMeshBleStatus, AdvEvent } from '../ble/tankMeshBle';
 import { makeMockTanks, tickMockTanks, appendAndPruneHistory } from '../ble/mockData';
 import {
@@ -28,6 +28,10 @@ import {
 } from '../notifications/local';
 import { registerBackgroundScan } from '../background/backgroundScan';
 
+// Restart the scan if no TankMesh advert has arrived for this long while
+// the app is on screen. Restarting is cheap, so err on the short side.
+const SCAN_WATCHDOG_MS = 45_000;
+
 type State = {
   tanks: Tank[];
   settings: AppSettings;
@@ -50,6 +54,8 @@ class TankStore {
   private ble = new TankMeshBle();
   private demoTimer: any = null;
   private started = false;
+  private lastAdvMs = 0;
+  private watchdog: any = null;
 
   subscribe = (l: () => void) => {
     this.listeners.add(l);
@@ -76,6 +82,19 @@ class TankStore {
       await this.ble.startScan();
     }
 
+    // Self-heal the scan. iOS (and some Android skins) can stop a BLE scan
+    // while the app is suspended without telling us, leaving the UI stuck on
+    // "SCANNING" with nothing arriving. Restart it whenever the app comes
+    // back to the foreground, and if it goes quiet for a while.
+    AppState.addEventListener('change', (st) => {
+      if (st === 'active') this.kickScan();
+    });
+    this.lastAdvMs = Date.now();
+    this.watchdog = setInterval(() => {
+      if (AppState.currentState !== 'active') return;
+      if (Date.now() - this.lastAdvMs > SCAN_WATCHDOG_MS) this.kickScan();
+    }, 15_000);
+
     // Register Android notification channel so the OS permission prompt
     // can appear on first threshold crossing. Do NOT request permission
     // here — ask contextually when the user turns on notifications.
@@ -92,13 +111,21 @@ class TankStore {
     }
   }
 
+  private kickScan() {
+    if (this.state.settings.demoMode || !this.ble.available) return;
+    this.lastAdvMs = Date.now(); // give the fresh scan a full window
+    this.ble.restartScan().catch(() => { /* status callback reports errors */ });
+  }
+
   destroy() {
     this.stopDemo();
+    if (this.watchdog) clearInterval(this.watchdog);
     this.ble.destroy();
   }
 
   // ---------- BLE callbacks ----------
   private onAdv = async (e: AdvEvent) => {
+    this.lastAdvMs = Date.now();
     const list = this.state.tanks.slice();
     let idx = list.findIndex((t) => t.mac === e.mac);
     if (idx < 0) {
