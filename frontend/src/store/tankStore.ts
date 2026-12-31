@@ -29,8 +29,10 @@ import {
 import { registerBackgroundScan } from '../background/backgroundScan';
 
 // Restart the scan if no TankMesh advert has arrived for this long while
-// the app is on screen. Restarting is cheap, so err on the short side.
-const SCAN_WATCHDOG_MS = 45_000;
+// the app is on screen. 3 min 3 s: long enough for slow-updating sensors,
+// and deliberately not a whole number of minutes so it never lines up
+// with a sensor's wake/advertise cycle.
+const SCAN_WATCHDOG_MS = 183_000;
 
 type State = {
   tanks: Tank[];
@@ -93,7 +95,7 @@ class TankStore {
     this.watchdog = setInterval(() => {
       if (AppState.currentState !== 'active') return;
       if (Date.now() - this.lastAdvMs > SCAN_WATCHDOG_MS) this.kickScan();
-    }, 15_000);
+    }, 1_000); // check every second so the restart lands at 3:03, not up to 15 s later
 
     // Register Android notification channel so the OS permission prompt
     // can appear on first threshold crossing. Do NOT request permission
